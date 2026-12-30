@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+dist/
+.dev.vars
+.DS_Store
+preview-*.html
+preview-*.png
+ui-preview.html
+.preview/

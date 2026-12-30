@@ -1,0 +1,17 @@
+{
+  "name": "etool",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "deploy": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260101.0",
+    "puppeteer-core": "^26.3.0",
+    "typescript": "^5.7.3",
+    "wrangler": "^4.0.0"
+  }
+}

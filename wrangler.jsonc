@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "etool",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-29",
+
+  // 部署时保留 Dashboard 里手动配置的变量和 Secrets，不被清空
+  "keep_vars": true,
+
+  // KV 省略 id：wrangler deploy 时自动创建并复用（resource provisioning）
+  "kv_namespaces": [
+    { "binding": "etool" }
+  ],
+
+  "queues": {
+    "producers": [
+      { "binding": "etool_queue", "queue": "etool-jobs" }
+    ],
+    "consumers": [
+      {
+        "queue": "etool-jobs",
+        "max_concurrency": 2,
+        "max_retries": 2,
+        "dead_letter_queue": "etool-dlq"
+      }
+    ]
+  },
+
+  "triggers": {
+    "crons": ["0 3 */3 * *"]
+  },
+
+  "vars": {
+    "RENEW_BEFORE_DAYS": "30",
+    "DNS_PROPAGATION_SECONDS": "20"
+  }
+}

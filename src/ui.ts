@@ -162,7 +162,7 @@ pre.code{background:var(--code);border:1px solid var(--line);border-radius:10px;
   </div>
   <div id="p-push" style="display:none">
     <div class="pagehead">
-      <div><h2>推送</h2><div class="sub" style="margin-bottom:0">经 GHA 把证书主动推到客户机；私钥只存 Worker，GHA 只转发密文，客户机零安装</div></div>
+      <div><h2>推送</h2><div class="sub" style="margin-bottom:0">经 GHA 把证书主动推到客户机；私钥只存 Worker，runner 仅内存短暂持有、用完销毁，客户机零安装</div></div>
       <div class="actions"><button id="btn-add-tgt">+ 添加目标</button></div>
     </div>
     <div class="card">
@@ -249,7 +249,7 @@ function showApp(){$('#login').style.display='none';$('#side').style.display='fl
 async function load(){S=await api('/state');render()}
 // 队列签发中 / 推送进行中 → 每 4 秒轮询刷新；全部结束自动停（0 额度浪费）
 function poll(){clearTimeout(pollT);
-  const busy=S&&(S.certs.some(c=>c.status==='pending')||(S.jobs||[]).some(j=>j.status==='dispatched'||j.status==='bridged'));
+  const busy=S&&(S.certs.some(c=>c.status==='pending')||(S.jobs||[]).some(j=>j.status==='dispatched'||j.status==='running'));
   if(busy)pollT=setTimeout(async()=>{try{await load()}catch(e){}},4000)}
 const VIEWS=['certs','dns','push','logs','settings']; // 新增页面只需在此登记并加 #p-<id> 块
 function page(p){document.querySelectorAll('.nav[data-p]').forEach(n=>n.classList.toggle('on',n.dataset.p===p));
@@ -352,7 +352,7 @@ function renderPush(){
     '<button type="button" data-act="trust" data-d="'+esc(t.id)+'">重置指纹</button>'+
     '<button type="button" class="danger" data-act="dtgt" data-d="'+esc(t.id)+'">删除</button></div></div></div></td></tr>').join('')
     :'<tr><td colspan="6" class="empty">暂无推送目标，点右上角「+ 添加目标」</td></tr>')+'</tbody>';
-  const jb=s=>s==='done'?'<span class="badge ok">完成</span>':s==='failed'?'<span class="badge err">失败</span>':'<span class="badge blue">'+(s==='bridged'?'桥接中':'已触发')+'</span>';
+  const jb=s=>s==='done'?'<span class="badge ok">完成</span>':s==='failed'?'<span class="badge err">失败</span>':'<span class="badge blue">'+(s==='running'?'推送中':'已触发')+'</span>';
   $('#t-jobs').innerHTML='<thead><tr><th style="width:150px">时间</th><th>目标</th><th>证书</th><th>状态</th><th>详情</th></tr></thead><tbody>'+
     (S.jobs.length?S.jobs.map(j=>'<tr><td class="mut">'+esc(j.createdAtIso.slice(5,19).replace('T',' '))+'</td><td><code>'+esc(j.host)+'</code></td>'+
     '<td><code>'+esc(j.domain)+'</code></td><td>'+jb(j.status)+'</td><td class="mut" style="white-space:normal;max-width:280px">'+
@@ -377,7 +377,7 @@ $('#btn-add-tgt').onclick=()=>{
     closeModal();toast('已添加目标');await load()}catch(e){toast(e.message)}}};
 $('#t-tgt').onclick=async e=>{const b=e.target.closest('button[data-act]');if(!b)return;const act=b.dataset.act,id=b.dataset.d;
   if(act==='run'){b.disabled=true;b.textContent='推送中';try{await api('/push/run',{method:'POST',body:JSON.stringify({id})});
-    toast('已触发推送，GHA 桥接中');await load()}catch(err){b.disabled=false;b.textContent='推送';toast('推送失败: '+(err.detail||err.message))}}
+    toast('已触发推送');await load()}catch(err){b.disabled=false;b.textContent='推送';toast('推送失败: '+(err.detail||err.message))}}
   else if(act==='trust'){await api('/push/trust?id='+encodeURIComponent(id),{method:'POST'});toast('已重置，下次推送重新记录指纹');await load()}
   else if(act==='dtgt'){confirmModal('删除推送目标','删除后不再向该机器推送证书（机器上已部署的文件不受影响）。',async()=>{
     await api('/push/targets?id='+encodeURIComponent(id),{method:'DELETE'});toast('已删除');await load()})}};

@@ -1,0 +1,34 @@
+name: push
+
+# SSH 证书推送：runner 以 GitHub OIDC 身份向 Worker 一次性领取私钥与证书
+# （仅进内存），ssh2 直连客户机写文件后回报。inputs 零机密；凭据换取仅限
+# 本仓库 workflow（Worker 校验 OIDC 签名 + repository claim）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "etool push job id"
+        required: true
+      origin:
+        description: "worker origin"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: push-${{ inputs.job_id }}
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install ssh2 --no-save --no-audit --no-fund
+      - run: node .github/scripts/push.mjs "${{ inputs.origin }}" "${{ inputs.job_id }}"

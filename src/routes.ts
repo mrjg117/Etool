@@ -28,13 +28,14 @@ import {
 } from "./api.cert";
 import { handleDnsAdd, handleDnsDelete, handleDnsVerify } from "./api.dns";
 import {
+  handlePushJobFetch,
   handlePushKeyGen,
+  handlePushReport,
   handlePushRun,
   handlePushTargetDelete,
   handlePushTargets,
   handlePushTrust,
 } from "./api.push";
-import { handleBridge } from "./push";
 import { isAdmin } from "./auth";
 import { json } from "./http";
 import type { Env } from "./types";
@@ -52,7 +53,8 @@ const ROUTES: Route[] = [
   // 免 Access 外部端点
   { m: "GET", p: "/p/cert", auth: "pass", h: handlePullCert },
   { m: "GET", p: "/p/health", auth: "pass", h: async () => json({ ok: true }) },
-  { m: "GET", p: "/p/bridge", auth: "pass", h: (q, e, u, c) => handleBridge(q, e, u, c) }, // GHA 哑字节桥
+  { m: "GET", p: "/p/push/job", auth: "pass", h: handlePushJobFetch }, // GHA runner 领任务（OIDC）
+  { m: "POST", p: "/p/push/report", auth: "pass", h: handlePushReport }, // GHA runner 回报（OIDC）
 
   // 控制页 + 登录流程（Access 保护，应用内免会话）
   { m: "GET", p: "/", auth: "none", h: handleAdminPage },
@@ -78,7 +80,7 @@ const ROUTES: Route[] = [
   { m: "DELETE", p: "/api/dns", auth: "admin", h: handleDnsDelete },
   { m: "POST", p: "/api/dns/verify", auth: "admin", h: handleDnsVerify },
 
-  // SSH 推送（页面触发 → GHA 哑桥 → Worker SSH 客户端）
+  // SSH 推送（页面触发 → GHA runner 内存推送 → 客户机）
   { m: "POST", p: "/api/push/keygen", auth: "admin", h: handlePushKeyGen },
   { m: "POST", p: "/api/push/targets", auth: "admin", h: handlePushTargets },
   { m: "DELETE", p: "/api/push/targets", auth: "admin", h: handlePushTargetDelete },

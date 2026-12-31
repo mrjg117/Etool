@@ -1,4 +1,5 @@
-// 推送管理端点：SSH 密钥、目标 CRUD、触发推送（/api/push*）
+// 推送管理端点：SSH 密钥、目标 CRUD、触发推送（/api/push*），
+// 以及 GHA runner 专用免 Access 端点（/p/push/job、/p/push/report，OIDC 鉴权）
 
 import { json } from "./http";
 import { validDomain } from "./auth";
@@ -13,7 +14,15 @@ import {
   savePushJob,
   savePushTarget,
 } from "./store";
-import { dispatchBridge, ensurePushKey, makeBridgeToken, setJob } from "./push";
+import {
+  completeJob,
+  dispatchPush,
+  ensurePushKey,
+  loadPushBundle,
+  setJob,
+  verifyOidc,
+  type PushReport,
+} from "./push";
 import { getPushKey } from "./store";
 import type { Env, PushTarget } from "./types";
 
@@ -90,15 +99,56 @@ export async function handlePushRun(request: Request, env: Env, url: URL): Promi
     domain: target.domain,
     createdAtIso: new Date().toISOString(),
   };
-  const token = await makeBridgeToken(env.SESSION_SECRET, jobId);
-  const origin = url.origin;
-  const d = await dispatchBridge(env, jobId, origin, token, target);
+  const d = await dispatchPush(env, jobId, url.origin);
   if (!d.ok) {
     await savePushJob(env.etool, { ...job, status: "failed", error: d.error });
     return json({ error: "dispatch_failed", detail: d.error }, 502);
   }
   await savePushJob(env.etool, job);
   return json({ ok: true, jobId });
+}
+
+// ---------- GHA runner 端点（免 Access，GitHub OIDC 鉴权） ----------
+
+function oidcError(err: unknown): Response {
+  return json({ error: err instanceof Error ? err.message : "forbidden" }, 403);
+}
+
+// runner 领取任务：OIDC 校验 → 一次性下发私钥与证书 → job 进 running
+export async function handlePushJobFetch(request: Request, env: Env, url: URL): Promise<Response> {
+  const jobId = url.searchParams.get("job") ?? "";
+  if (!jobId) return json({ error: "invalid_request" }, 400);
+  try {
+    await verifyOidc(env, request);
+  } catch (err) {
+    return oidcError(err);
+  }
+  const bundle = await loadPushBundle(env, jobId);
+  if (!bundle) return json({ error: "job unavailable or already taken" }, 409);
+  const job = (await getPushJob(env.etool, jobId))!;
+  await setJob(env, job, { status: "running" });
+  return json(bundle);
+}
+
+// runner 回报结果：OIDC 校验 → 更新 job + TOFU 指纹
+export async function handlePushReport(request: Request, env: Env, url: URL): Promise<Response> {
+  const jobId = url.searchParams.get("job") ?? "";
+  if (!jobId) return json({ error: "invalid_request" }, 400);
+  try {
+    await verifyOidc(env, request);
+  } catch (err) {
+    return oidcError(err);
+  }
+  const body = (await request.json().catch(() => ({}))) as Partial<PushReport>;
+  const report: PushReport = {
+    ok: !!body.ok,
+    error: typeof body.error === "string" ? body.error : undefined,
+    output: typeof body.output === "string" ? body.output : undefined,
+    fingerprint: typeof body.fingerprint === "string" ? body.fingerprint : undefined,
+  };
+  const job = await completeJob(env, jobId, report);
+  if (!job) return json({ error: "job not running" }, 409);
+  return json({ ok: true });
 }
 
 // 列表（页面 state 用）

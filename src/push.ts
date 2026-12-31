@@ -1,11 +1,12 @@
-// SSH 推送编排：目标管理数据在此之上，核心链路 = 页面触发 → dispatch GHA →
-// GHA runner 哑字节桥（TCP↔WebSocket）→ Worker 内 SSH 客户端写证书。
-// 机密分布：SSH 私钥 / GITHUB_TOKEN 只存 Worker；runner 只过密文，不留盘。
+// SSH 推送编排：页面触发 → dispatch GHA → runner 以 GitHub OIDC 身份向
+// Worker 换取私钥与证书（仅进内存）→ ssh2 直连客户机写文件 → 回报结果。
+// 机密分布：SSH 私钥 / GITHUB_TOKEN 只存 Worker；runner 只在内存短暂持有
+// 私钥，不落盘、不打印、job 结束销毁；除本仓库 push workflow 外无人可换凭据。
 
-import { bytesToB64Url, concat, decryptText, encryptText, extractFirstCertificatePem } from "./crypto";
-import { getCert, getPushKey, getPushJob, getPushTarget, newJobId, savePushJob, savePushKey, savePushTarget } from "./store";
-import { SshClient, type SshSessionIo } from "./ssh";
-import type { CertRecord, Env, PushJob, PushJobStatus, PushKey, PushTarget } from "./types";
+import { base64ToBytes, concat, decryptText, encryptText, extractFirstCertificatePem } from "./crypto";
+import { getCert, getPushJob, getPushKey, getPushTarget, savePushJob, savePushKey, savePushTarget } from "./store";
+import type { Env, PushJob, PushJobStatus, PushKey, PushTarget } from "./types";
+
 const enc = new TextEncoder();
 
 function stdB64(bytes: Uint8Array): string {
@@ -26,85 +27,98 @@ function sshString(b: Uint8Array): Uint8Array {
 
 // ---------- SSH 密钥对（ed25519） ----------
 
+// ed25519 PKCS#8 → OpenSSH 容器 PEM（ssh2 v2 私钥解析只认 OPENSSH PRIVATE KEY）
+function pkcs8ToOpenSshPem(pkcs8B64: string, pubBlobB64: string): string {
+  const der = base64ToBytes(pkcs8B64);
+  const seed = der.subarray(der.length - 32); // ed25519 PKCS#8 固定头部，末 32B 即私钥
+  const pub = base64ToBytes(pubBlobB64);
+  const u32 = (n: number): Uint8Array => new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]);
+  const sstr = (b: Uint8Array): Uint8Array => concat(u32(b.length), b);
+  const check = crypto.getRandomValues(new Uint8Array(4));
+  // OpenSSH ed25519 布局：keytype → pub32 → sk64(seed‖pub) → comment → padding
+  const pub32 = pub.subarray(pub.length - 32);
+  const inner = concat(
+    check,
+    check,
+    sstr(enc.encode("ssh-ed25519")),
+    sstr(pub32),
+    sstr(concat(seed, pub32)),
+    sstr(enc.encode("etool")),
+  );
+  const pad = (8 - (inner.length % 8)) % 8;
+  const padded = new Uint8Array(inner.length + pad);
+  padded.set(inner);
+  for (let i = 0; i < pad; i++) padded[inner.length + i] = i + 1;
+  const body = concat(
+    enc.encode("openssh-key-v1\0"),
+    sstr(enc.encode("none")),
+    sstr(enc.encode("none")),
+    sstr(new Uint8Array(0)),
+    u32(1),
+    sstr(pub),
+    sstr(padded),
+  );
+  const b64 = stdB64(body);
+  return `-----BEGIN OPENSSH PRIVATE KEY-----\n${b64.match(/.{1,70}/g)?.join("\n") ?? b64}\n-----END OPENSSH PRIVATE KEY-----\n`;
+}
+
+// 从 pubSsh 单行提取 SSH wire 公钥 blob（旧 KV 记录兼容用）
+function pubBlobFromPubSsh(pubSsh: string): string {
+  return pubSsh.split(" ")[1] ?? "";
+}
+
 export async function ensurePushKey(env: Env): Promise<PushKey> {
   const existing = await getPushKey(env.etool);
   if (existing) return existing;
-  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
-    "sign",
-  ])) as CryptoKeyPair;
+  const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign"])) as CryptoKeyPair;
   const pubRaw = new Uint8Array((await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer);
-  const pkcs8 = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+  const pkcs8 = stdB64(new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer));
   const blob = concat(sshString(enc.encode("ssh-ed25519")), sshString(pubRaw));
   const key: PushKey = {
     pubSsh: `ssh-ed25519 ${stdB64(blob)} etool`,
-    pubBlobB64: stdB64(blob),
-    privPkcs8B64: stdB64(pkcs8),
-    privEnc: "",
+    privEnc: await encryptText(env.SESSION_SECRET, pkcs8ToOpenSshPem(pkcs8, stdB64(blob))),
   };
-  key.privEnc = await encryptText(env.SESSION_SECRET, key.privPkcs8B64);
   await savePushKey(env.etool, key);
   return key;
 }
 
-async function loadPrivPkcs8(env: Env): Promise<string> {
+// 解密私钥（仅在响应给 runner 的瞬间进内存）；旧记录存的是 PKCS#8 base64，现场转 OpenSSH PEM
+async function loadPrivPem(env: Env): Promise<string> {
   const key = await getPushKey(env.etool);
   if (!key) throw new Error("push_key_missing");
-  return decryptText(env.SESSION_SECRET, key.privEnc);
+  const raw = await decryptText(env.SESSION_SECRET, key.privEnc);
+  if (raw.startsWith("-----BEGIN")) return raw;
+  return pkcs8ToOpenSshPem(raw, pubBlobFromPubSsh(key.pubSsh));
 }
 
-// ---------- 桥接一次性令牌（90 秒有效，防重放） ----------
+// ---------- GitHub OIDC：runner 自带身份 JWT，仅本仓库 push workflow 可通过 ----------
 
-async function hmacToken(secret: string, payload: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(payload)));
-  return bytesToB64Url(sig).slice(0, 32);
-}
+const OIDC_ISS = "https://token.actions.githubusercontent.com";
 
-export async function makeBridgeToken(secret: string, jobId: string): Promise<string> {
-  const exp = Math.floor(Date.now() / 1000) + 90;
-  const payload = `${jobId}.${exp}`;
-  return `${payload}.${await hmacToken(secret, `bridge|${payload}`)}`;
-}
-
-async function verifyBridgeToken(secret: string, jobId: string, token: string): Promise<boolean> {
+export async function verifyOidc(env: Env, request: Request): Promise<void> {
+  const token = (request.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  if (!token) throw new Error("oidc token missing");
   const parts = token.split(".");
-  if (parts.length !== 3) return false;
-  const [jid, expStr, mac] = parts;
-  if (jid !== jobId || !/^\d+$/.test(expStr)) return false;
-  if (Number(expStr) < Math.floor(Date.now() / 1000)) return false;
-  const expect = await hmacToken(secret, `bridge|${jid}.${expStr}`);
-  return mac === expect;
-}
-
-// ---------- 执行脚本（单 exec 写全部文件 + 可选 reload） ----------
-
-function shQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
-export function buildScript(target: PushTarget, cert: CertRecord): string {
-  const leaf = extractFirstCertificatePem(cert.certPem!);
-  const files: [string, string][] = [
-    ["fullchain.pem", cert.certPem!],
-    ["cert.pem", leaf],
-    ["key.pem", cert.keyPem!],
-  ];
-  const b64 = (pem: string) => stdB64(enc.encode(pem));
-  const lines = ["set -e", `mkdir -p ${shQuote(target.remotePath)}`];
-  for (const [name, content] of files) {
-    const p = `${target.remotePath}/${name}`;
-    lines.push(`base64 -d > ${shQuote(p)} <<'EOETOOL'`, b64(content), "EOETOOL");
-  }
-  lines.push(`chmod 600 ${shQuote(`${target.remotePath}/key.pem`)}`);
-  if (target.reloadCmd?.trim()) lines.push(target.reloadCmd.trim());
-  lines.push("echo ETOOL_PUSH_OK");
-  return lines.join("\n") + "\n";
+  if (parts.length !== 3) throw new Error("oidc token malformed");
+  const dec = new TextDecoder();
+  const payload = JSON.parse(dec.decode(base64ToBytes(parts[1])));
+  if (payload.iss !== OIDC_ISS) throw new Error("oidc issuer mismatch");
+  if (payload.repository !== env.GITHUB_REPO) throw new Error("oidc repository mismatch");
+  if (Number(payload.exp) < Math.floor(Date.now() / 1000)) throw new Error("oidc token expired");
+  const header = JSON.parse(dec.decode(base64ToBytes(parts[0])));
+  const jwks = (await (await fetch(`${OIDC_ISS}/.well-known/jwks`)).json()) as {
+    keys: { kid: string; kty: string }[];
+  };
+  const jwk = jwks.keys.find((k) => k.kid === header.kid && k.kty === "RSA");
+  if (!jwk) throw new Error("oidc signing key not found");
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    base64ToBytes(parts[2]),
+    enc.encode(`${parts[0]}.${parts[1]}`),
+  );
+  if (!ok) throw new Error("oidc signature invalid");
 }
 
 // ---------- job 状态 ----------
@@ -123,40 +137,26 @@ export async function setJob(
 
 // ---------- dispatch GHA ----------
 
-// 触发 bridge workflow；runner 回连 /p/bridge 建立 WebSocket 后 SSH 开始
-export async function dispatchBridge(
+// inputs 只含 job_id 与 origin，均非机密；凭据由 runner 的 OIDC 身份保证
+export async function dispatchPush(
   env: Env,
   jobId: string,
   origin: string,
-  token: string,
-  target: PushTarget,
 ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) {
     return { ok: false, status: 500, error: "github_not_configured" };
   }
-  const res = await fetch(
-    `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/bridge.yml/dispatches`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "etool",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        ref: "main",
-        inputs: {
-          job_id: jobId,
-          origin,
-          token,
-          host: target.host,
-          port: String(target.port),
-        },
-      }),
+  const res = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/push.yml/dispatches`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "etool",
+      "Content-Type": "application/json",
     },
-  );
+    body: JSON.stringify({ ref: "main", inputs: { job_id: jobId, origin } }),
+  });
   if (!res.ok) {
     const detail = (await res.text().catch(() => "")).slice(0, 200);
     return { ok: false, status: res.status, error: `github_dispatch_${res.status}: ${detail}` };
@@ -164,93 +164,74 @@ export async function dispatchBridge(
   return { ok: true };
 }
 
-// ---------- bridge WebSocket 端点（/p/bridge） ----------
+// ---------- runner 换取凭据（GET /p/push/job） ----------
 
-// GHA runner 专用：一次性 token 校验 + job 防重放（bridged 后拒绝再连）
-export async function handleBridge(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
-  const jobId = url.searchParams.get("job") ?? "";
-  const token = url.searchParams.get("token") ?? "";
-  if (!jobId || !(await verifyBridgeToken(env.SESSION_SECRET, jobId, token))) {
-    return new Response("forbidden", { status: 403 });
-  }
-  const job = await getPushJob(env.etool, jobId);
-  if (!job || job.status !== "dispatched") {
-    return new Response("job unavailable", { status: 409 });
-  }
-  const pair = new WebSocketPair();
-  pair[1].accept();
-  ctx.waitUntil(executePush(env, jobId, pair[1]));
-  return new Response(null, { status: 101, webSocket: pair[0] });
+export interface PushBundle {
+  host: string;
+  port: number;
+  user: string;
+  remotePath: string;
+  reloadCmd?: string;
+  expectedFingerprint?: string; // TOFU：空 = 首次，接受并回报指纹
+  privPem: string;
+  fullchainPem: string;
+  leafPem: string;
+  keyPem: string;
 }
 
-async function executePush(env: Env, jobId: string, ws: WebSocket): Promise<void> {
-  const job = (await getPushJob(env.etool, jobId))!;
-  const target = (await getPushTarget(env.etool, job.targetId))!;
+// 一次性领取：领走后 job → running，再次请求 409（私钥不会二次下发）
+export async function loadPushBundle(env: Env, jobId: string): Promise<PushBundle | null> {
+  const job = await getPushJob(env.etool, jobId);
+  if (!job || job.status !== "dispatched") return null;
+  const target = await getPushTarget(env.etool, job.targetId);
+  if (!target) return null;
+  const cert = await getCert(env.etool, job.domain);
+  if (!cert || cert.status !== "active" || !cert.certPem || !cert.keyPem) return null;
+  let privPem: string;
   try {
-    const cert = await getCert(env.etool, job.domain);
-    if (!cert || cert.status !== "active" || !cert.certPem || !cert.keyPem) {
-      throw new Error("certificate not active");
-    }
-    const privPkcs8B64 = await loadPrivPkcs8(env);
-    const key = await getPushKey(env.etool);
-    if (!key) throw new Error("push_key_missing");
+    privPem = await loadPrivPem(env);
+  } catch {
+    return null;
+  }
+  return {
+    host: target.host,
+    port: target.port,
+    user: target.user,
+    remotePath: target.remotePath,
+    reloadCmd: target.reloadCmd,
+    expectedFingerprint: target.fingerprint,
+    privPem,
+    fullchainPem: cert.certPem,
+    leafPem: extractFirstCertificatePem(cert.certPem),
+    keyPem: cert.keyPem,
+  };
+}
 
-    const io: SshSessionIo = {
-      onData: (cb) => {
-        // Workers WebSocket 无 DOM 风格 onmessage 属性，走 addEventListener
-        ws.addEventListener("message", (ev) => {
-          const d = (ev as MessageEvent).data;
-          cb(typeof d === "string" ? enc.encode(d) : new Uint8Array(d as ArrayBuffer));
-        });
-      },
-      onDead: (cb) => {
-        ws.addEventListener("close", () => cb());
-        ws.addEventListener("error", () => cb());
-      },
-      send: (d) => ws.send(d),
-      close: () => {
-        try {
-          ws.close(1000, "done");
-        } catch {
-          // 已关
-        }
-      },
-    };
+// ---------- runner 回报（POST /p/push/report） ----------
 
-    await setJob(env, job, { status: "bridged" });
-    const client = new SshClient(io);
-    const closed = new Promise<never>((_, reject) =>
-      client.onDead(() => reject(new Error("bridge closed early"))),
-    );
-    const res = await Promise.race([
-      client.run({
-        user: target.user,
-        privPkcs8B64,
-        selfPubBlobB64: key.pubBlobB64,
-        script: buildScript(target, cert),
-        expectedFingerprint: target.fingerprint,
-      }),
-      closed,
-    ]);
-    // TOFU：首次连接登记指纹
-    if (!target.fingerprint) {
-      target.fingerprint = res.fingerprint;
+export interface PushReport {
+  ok: boolean;
+  error?: string;
+  output?: string;
+  fingerprint?: string; // 实际主机指纹；目标未登记时据此 TOFU
+}
+
+export async function completeJob(env: Env, jobId: string, report: PushReport): Promise<PushJob | null> {
+  const job = await getPushJob(env.etool, jobId);
+  // 只认 running 状态：防止重放已结束任务、抢占未触发任务
+  if (!job || job.status !== "running") return null;
+  const patch: Partial<PushJob> = report.ok
+    ? { status: "done", output: (report.output ?? "").slice(0, 4096) }
+    : { status: "failed", error: (report.error ?? "unknown").slice(0, 500), output: (report.output ?? "").slice(0, 4096) };
+  const next = { ...job, ...patch, finishedAtIso: new Date().toISOString() };
+  await savePushJob(env.etool, next);
+  // TOFU：首次回报登记指纹（Worker 不再比对，runner 已按 expectedFingerprint 校验）
+  if (report.fingerprint) {
+    const target = await getPushTarget(env.etool, job.targetId);
+    if (target && !target.fingerprint) {
+      target.fingerprint = report.fingerprint.slice(0, 200);
       await savePushTarget(env.etool, target);
     }
-    if (res.exec.exitCode !== undefined && res.exec.exitCode !== 0) {
-      throw new Error(`remote exit ${res.exec.exitCode}: ${res.exec.output || "(no output)"}`);
-    }
-    await setJob(env, job, { status: "done", output: res.exec.output });
-  } catch (err) {
-    await setJob(env, job, {
-      status: "failed",
-      error: err instanceof Error ? err.message : String(err),
-    });
-  } finally {
-    try {
-      ws.close(1000, "done");
-    } catch {
-      // 已关
-    }
   }
+  return next;
 }

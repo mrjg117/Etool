@@ -79,7 +79,7 @@ export interface QueueMessage {
   force?: boolean;
 }
 
-// ---------- SSH 推送（页面触发 → Worker 跑 SSH 客户端 → GHA 哑字节桥） ----------
+// ---------- SSH 推送（页面触发 → GHA runner 内存推送 → 客户机） ----------
 
 // 推送目标：客户机零安装，只需 authorized_keys 预置公钥（公钥非机密）
 export interface PushTarget {
@@ -94,9 +94,9 @@ export interface PushTarget {
   createdAtIso: string;
 }
 
-export type PushJobStatus = "dispatched" | "bridged" | "done" | "failed";
+export type PushJobStatus = "dispatched" | "running" | "done" | "failed";
 
-// 推送任务：dispatched=GHA 已触发 / bridged=桥已接通 / done / failed
+// 推送任务：dispatched=GHA 已触发 / running=runner 已领任务 / done / failed
 export interface PushJob {
   id: string;
   status: PushJobStatus;
@@ -112,9 +112,7 @@ export interface PushJob {
 // Worker 内生成的 SSH ed25519 密钥对：公钥明文展示，私钥 AES-GCM 加密存
 export interface PushKey {
   pubSsh: string; // openssh 单行公钥（写进 authorized_keys）
-  pubBlobB64: string; // SSH wire 公钥 blob（认证时组装签名体）
-  privPkcs8B64: string; // PKCS#8 私钥 base64（未加密时序值，落盘前 encryptText）
-  privEnc: string; // encryptText(SESSION_SECRET, privPkcs8B64)
+  privEnc: string; // encryptText(SESSION_SECRET, pkcs8 base64)
 }
 
 export interface LogEntry {
@@ -129,7 +127,7 @@ export interface Env {
   ADMIN_PASSWORD_HASH: string;
   SESSION_SECRET: string;
   PULL_TOKEN: string;
-  // GHA 推送桥：dispatch workflow 用的 PAT（repo + workflow 权限）与仓库全名
+  // GHA 推送：dispatch workflow 用的 PAT（repo + workflow 权限）与仓库全名
   GITHUB_TOKEN?: string;
   GITHUB_REPO?: string;
   RENEW_BEFORE_DAYS?: string;

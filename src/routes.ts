@@ -27,12 +27,20 @@ import {
   handlePullCert,
 } from "./api.cert";
 import { handleDnsAdd, handleDnsDelete, handleDnsVerify } from "./api.dns";
+import {
+  handlePushKeyGen,
+  handlePushRun,
+  handlePushTargetDelete,
+  handlePushTargets,
+  handlePushTrust,
+} from "./api.push";
+import { handleBridge } from "./push";
 import { isAdmin } from "./auth";
 import { json } from "./http";
 import type { Env } from "./types";
 
 export type AuthMode = "admin" | "none" | "pass";
-export type Handler = (request: Request, env: Env, url: URL) => Promise<Response>;
+export type Handler = (request: Request, env: Env, url: URL, ctx: ExecutionContext) => Promise<Response>;
 export interface Route {
   m: "GET" | "POST" | "DELETE";
   p: string;
@@ -44,6 +52,7 @@ const ROUTES: Route[] = [
   // 免 Access 外部端点
   { m: "GET", p: "/p/cert", auth: "pass", h: handlePullCert },
   { m: "GET", p: "/p/health", auth: "pass", h: async () => json({ ok: true }) },
+  { m: "GET", p: "/p/bridge", auth: "pass", h: (q, e, u, c) => handleBridge(q, e, u, c) }, // GHA 哑字节桥
 
   // 控制页 + 登录流程（Access 保护，应用内免会话）
   { m: "GET", p: "/", auth: "none", h: handleAdminPage },
@@ -68,17 +77,24 @@ const ROUTES: Route[] = [
   { m: "POST", p: "/api/dns", auth: "admin", h: handleDnsAdd },
   { m: "DELETE", p: "/api/dns", auth: "admin", h: handleDnsDelete },
   { m: "POST", p: "/api/dns/verify", auth: "admin", h: handleDnsVerify },
+
+  // SSH 推送（页面触发 → GHA 哑桥 → Worker SSH 客户端）
+  { m: "POST", p: "/api/push/keygen", auth: "admin", h: handlePushKeyGen },
+  { m: "POST", p: "/api/push/targets", auth: "admin", h: handlePushTargets },
+  { m: "DELETE", p: "/api/push/targets", auth: "admin", h: handlePushTargetDelete },
+  { m: "POST", p: "/api/push/trust", auth: "admin", h: handlePushTrust },
+  { m: "POST", p: "/api/push/run", auth: "admin", h: handlePushRun },
 ];
 
 const EXACT = new Map<string, Route>(ROUTES.map((r) => [`${r.m} ${r.p}`, r]));
 
 // 精确匹配 + 前置鉴权，分发零正则
-export async function route(request: Request, env: Env): Promise<Response> {
+export async function route(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const r = EXACT.get(`${request.method} ${url.pathname}`);
   if (!r) return json({ error: "not_found" }, 404);
   if (r.auth === "admin" && !(await isAdmin(request, env))) {
     return json({ error: "unauthorized" }, 401);
   }
-  return r.h(request, env, url);
+  return r.h(request, env, url, ctx);
 }

@@ -10,6 +10,10 @@ import {
   type DnsAccount,
   type DnsMeta,
   type LogEntry,
+  type PushJob,
+  type PushJobStatus,
+  type PushKey,
+  type PushTarget,
   type Settings,
 } from "./types";
 
@@ -22,6 +26,9 @@ export const kvKey = {
   logs: "log:recent",
   webauthn: "webauthn:admin",
   config: (feature: string) => `cfg:${feature}:main`,
+  pushTarget: (id: string) => `pushtgt:${id}`,
+  pushJob: (id: string) => `pushjob:${id}`,
+  pushKey: "push:key",
 };
 
 // ---------- 证书登记表 ----------
@@ -228,4 +235,106 @@ export async function saveWebauthnCredential(kv: KVNamespace, cred: StoredCreden
 
 export async function deleteWebauthnCredential(kv: KVNamespace): Promise<void> {
   await kv.delete(kvKey.webauthn);
+}
+
+// ---------- SSH 推送：目标 / 任务 / 密钥 ----------
+
+export async function getPushTarget(kv: KVNamespace, id: string): Promise<PushTarget | null> {
+  const raw = await kv.get(kvKey.pushTarget(id));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as PushTarget;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePushTarget(kv: KVNamespace, t: PushTarget): Promise<void> {
+  await kv.put(kvKey.pushTarget(t.id), JSON.stringify(t), {
+    metadata: { host: t.host, user: t.user, domain: t.domain } satisfies PushTargetMeta,
+  });
+}
+
+export async function deletePushTarget(kv: KVNamespace, id: string): Promise<void> {
+  await kv.delete(kvKey.pushTarget(id));
+}
+
+export interface PushTargetMeta {
+  host?: string;
+  user?: string;
+  domain?: string;
+}
+
+export async function listPushTargets(kv: KVNamespace): Promise<PushTarget[]> {
+  const page = await kv.list<PushTargetMeta>({ prefix: "pushtgt:", limit: 1000 });
+  const out = await Promise.all(
+    page.keys.map(async (k) => {
+      const raw = await kv.get(k.name);
+      if (!raw) return null;
+      try {
+        return JSON.parse(raw) as PushTarget;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return out.filter((t): t is PushTarget => !!t).sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+}
+
+// 任务 id 带时间前缀，KV list 字典序即时间序，倒序取最近
+export function newJobId(): string {
+  return `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+export async function getPushJob(kv: KVNamespace, id: string): Promise<PushJob | null> {
+  const raw = await kv.get(kvKey.pushJob(id));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as PushJob;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePushJob(kv: KVNamespace, j: PushJob): Promise<void> {
+  await kv.put(kvKey.pushJob(j.id), JSON.stringify(j), {
+    // 7 天自动清，无垃圾
+    expirationTtl: 7 * 86400,
+    metadata: { status: j.status, host: j.host, domain: j.domain } satisfies PushJobMeta,
+  });
+}
+
+export interface PushJobMeta {
+  status?: PushJobStatus;
+  host?: string;
+  domain?: string;
+}
+
+export async function listPushJobs(kv: KVNamespace, limit = 20): Promise<PushJob[]> {
+  const page = await kv.list<PushJobMeta>({ prefix: "pushjob:", limit: 1000 });
+  const out: PushJob[] = [];
+  for (const k of page.keys.slice(-limit).reverse()) {
+    const raw = await kv.get(k.name);
+    if (!raw) continue;
+    try {
+      out.push(JSON.parse(raw) as PushJob);
+    } catch {
+      // 跳过坏记录
+    }
+  }
+  return out;
+}
+
+export async function getPushKey(kv: KVNamespace): Promise<PushKey | null> {
+  const raw = await kv.get(kvKey.pushKey);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as PushKey;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePushKey(kv: KVNamespace, key: PushKey): Promise<void> {
+  await kv.put(kvKey.pushKey, JSON.stringify(key));
 }

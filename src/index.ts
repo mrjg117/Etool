@@ -6,9 +6,9 @@ import { runScheduler } from "./scheduler";
 import type { Env, QueueMessage } from "./types";
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
-      return await route(request, env);
+      return await route(request, env, ctx);
     } catch (err) {
       // 把 Worker 异常直接回给调用方，避免只看到 1101 看不到原因
       console.error("[fetch] 未处理异常:", err);

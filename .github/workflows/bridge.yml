@@ -1,0 +1,46 @@
+name: bridge
+
+# SSH 推送哑字节桥：runner 只转发密文字节（Worker WebSocket ↔ 客户机 TCP 22），
+# 不接触任何机密；inputs 里的一次性 token 90 秒过期、单 job 单次使用。
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "etool push job id"
+        required: true
+      origin:
+        description: "worker origin"
+        required: true
+      token:
+        description: "one-time bridge token (90s)"
+        required: true
+      host:
+        description: "target ssh host"
+        required: true
+      port:
+        description: "target ssh port"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bridge-${{ inputs.job_id }}
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: >-
+          node .github/scripts/bridge.mjs
+          "${{ inputs.origin }}"
+          "${{ inputs.job_id }}"
+          "${{ inputs.token }}"
+          "${{ inputs.host }}"
+          "${{ inputs.port }}"

@@ -134,6 +134,7 @@ pre.code{background:var(--code);border:1px solid var(--line);border-radius:10px;
   <div class="logo" style="display:flex;align-items:center;justify-content:space-between"><div>Etool</div><button type="button" id="btn-theme" class="tbtn"><svg id="ic-auto" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8.5 21h7M12 17v4"/></svg><svg id="ic-sun" style="display:none" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M4.6 19.4l1.8-1.8M17.6 6.4l1.8-1.8"/></svg><svg id="ic-moon" style="display:none" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button></div>
   <div class="nav on" data-p="certs"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="8" r="6"/><path d="M8.8 12.9 7.5 22l4.5-2.7L16.5 22l-1.3-9.1"/></svg><span class="t">证书</span></div>
   <div class="nav" data-p="dns"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 2.6 4 5.7 4 9s-1.2 6.4-4 9c-2.8-2.6-4-5.7-4-9s1.2-6.4 4-9z"/></svg><span class="t">DNS 凭证</span></div>
+  <div class="nav" data-p="push"><svg class="ic" viewBox="0 0 24 24"><path d="M22 2 11 13M22 2 15 22l-4-9-9-4z"/></svg><span class="t">推送</span></div>
   <div class="nav" data-p="logs"><svg class="ic" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg><span class="t">日志</span></div>
   <div class="nav" data-p="settings"><svg class="ic" viewBox="0 0 24 24"><path d="M4 21v-6M4 12V3M12 21v-9M12 9V3M20 21v-4M20 14V3M2 15h4M10 9h4M18 17h4"/></svg><span class="t">设置</span></div>
   <div class="sp"></div>
@@ -158,6 +159,22 @@ pre.code{background:var(--code);border:1px solid var(--line);border-radius:10px;
   <div id="p-logs" style="display:none">
     <div class="pagehead"><div><h2>日志</h2><div class="sub" style="margin-bottom:0">仅记录最终失败（重试耗尽）事件，最近 50 条</div></div></div>
     <div class="card tblwrap"><table id="t-log"></table></div>
+  </div>
+  <div id="p-push" style="display:none">
+    <div class="pagehead">
+      <div><h2>推送</h2><div class="sub" style="margin-bottom:0">经 GHA 把证书主动推到客户机；私钥只存 Worker，GHA 只转发密文，客户机零安装</div></div>
+      <div class="actions"><button id="btn-add-tgt">+ 添加目标</button></div>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">SSH 公钥（写进客户机 authorized_keys，公钥非机密）</h3>
+      <div class="row" style="flex-wrap:nowrap">
+        <input id="push-pub" readonly style="flex:1;min-width:0;font-family:ui-monospace,Consolas,monospace" placeholder="尚未生成，点右侧生成">
+        <button id="btn-push-pub-copy" class="sm ghost" style="display:none">复制</button>
+        <button id="btn-push-keygen" class="ghost">生成密钥</button>
+      </div>
+    </div>
+    <div class="card tblwrap"><table id="t-tgt"></table></div>
+    <div class="card tblwrap"><table id="t-jobs"></table></div>
   </div>
   <div id="p-settings" style="display:none">
     <div class="pagehead"><div><h2>设置</h2><div class="sub" style="margin-bottom:0">保存立即生效</div></div></div>
@@ -230,10 +247,11 @@ function showLogin(){$('#app').style.display='none';$('#side').style.display='no
   fetch('/api/webauthn/login-options',{method:'POST'}).then(r=>{$('#btn-passkey').style.display=r.ok?'':'none'}).catch(()=>{})}
 function showApp(){$('#login').style.display='none';$('#side').style.display='flex';$('#app').style.display='block'}
 async function load(){S=await api('/state');render()}
-// 队列签发中 → 每 4 秒轮询刷新；全部签完自动停（0 额度浪费）
+// 队列签发中 / 推送进行中 → 每 4 秒轮询刷新；全部结束自动停（0 额度浪费）
 function poll(){clearTimeout(pollT);
-  if(S&&S.certs.some(c=>c.status==='pending'))pollT=setTimeout(async()=>{try{await load()}catch(e){}},4000)}
-const VIEWS=['certs','dns','logs','settings']; // 新增页面只需在此登记并加 #p-<id> 块
+  const busy=S&&(S.certs.some(c=>c.status==='pending')||(S.jobs||[]).some(j=>j.status==='dispatched'||j.status==='bridged'));
+  if(busy)pollT=setTimeout(async()=>{try{await load()}catch(e){}},4000)}
+const VIEWS=['certs','dns','push','logs','settings']; // 新增页面只需在此登记并加 #p-<id> 块
 function page(p){document.querySelectorAll('.nav[data-p]').forEach(n=>n.classList.toggle('on',n.dataset.p===p));
   VIEWS.forEach(x=>$('#p-'+x).style.display=x===p?'block':'none');
   try{localStorage.setItem('pg',p)}catch(e){}}
@@ -322,6 +340,47 @@ function renderDns(){const PN={};(S.platforms||[]).forEach(p=>PN[p.id]=p.label);
 function renderLogs(){$('#t-log').innerHTML='<thead><tr><th style="width:150px">时间</th><th>域名</th><th>原因</th></tr></thead><tbody>'+
   (S.logs.length?S.logs.map(l=>'<tr><td class="mut">'+esc(l.t.slice(0,19).replace('T',' '))+'</td><td><code>'+esc(l.domain)+'</code></td><td style="white-space:normal">'+esc(l.msg)+'</td></tr>').join('')
   :'<tr><td colspan="3" class="empty">无失败记录</td></tr>')+'</tbody>'}
+function renderPush(){
+  const pub=$('#push-pub');
+  if(S.pubSsh){pub.value=S.pubSsh;$('#btn-push-pub-copy').style.display=''}else{pub.value='';$('#btn-push-pub-copy').style.display='none'}
+  $('#t-tgt').innerHTML='<thead><tr><th>主机</th><th>用户</th><th>证书</th><th>远程目录</th><th>主机指纹</th><th>操作</th></tr></thead><tbody>'+
+    (S.targets.length?S.targets.map(t=>'<tr><td><code>'+esc(t.host)+':'+t.port+'</code></td><td>'+esc(t.user)+
+    '</td><td><code>'+esc(t.domain)+'</code></td><td class="mut">'+esc(t.remotePath)+'</td>'+
+    '<td>'+(t.fingerprint?'<span class="badge ok" title="'+esc(t.fingerprint)+'">已登记</span>':'<span class="badge">待首次推送</span>')+'</td>'+
+    '<td><div class="row"><button type="button" class="sm" data-act="run" data-d="'+esc(t.id)+'">推送</button>'+
+    '<div class="menu-wrap"><button type="button" class="sm ghost ops-btn">操作 ▾</button><div class="ops">'+
+    '<button type="button" data-act="trust" data-d="'+esc(t.id)+'">重置指纹</button>'+
+    '<button type="button" class="danger" data-act="dtgt" data-d="'+esc(t.id)+'">删除</button></div></div></div></td></tr>').join('')
+    :'<tr><td colspan="6" class="empty">暂无推送目标，点右上角「+ 添加目标」</td></tr>')+'</tbody>';
+  const jb=s=>s==='done'?'<span class="badge ok">完成</span>':s==='failed'?'<span class="badge err">失败</span>':'<span class="badge blue">'+(s==='bridged'?'桥接中':'已触发')+'</span>';
+  $('#t-jobs').innerHTML='<thead><tr><th style="width:150px">时间</th><th>目标</th><th>证书</th><th>状态</th><th>详情</th></tr></thead><tbody>'+
+    (S.jobs.length?S.jobs.map(j=>'<tr><td class="mut">'+esc(j.createdAtIso.slice(5,19).replace('T',' '))+'</td><td><code>'+esc(j.host)+'</code></td>'+
+    '<td><code>'+esc(j.domain)+'</code></td><td>'+jb(j.status)+'</td><td class="mut" style="white-space:normal;max-width:280px">'+
+    esc((j.status==='failed'&&j.error)||j.output||'—')+'</td></tr>').join('')
+    :'<tr><td colspan="5" class="empty">暂无推送记录</td></tr>')+'</tbody>'}
+$('#btn-push-keygen').onclick=async()=>{try{await api('/push/keygen',{method:'POST'});toast('已生成 SSH 密钥');await load()}catch(e){toast(e.message)}};
+$('#btn-push-pub-copy').onclick=()=>{navigator.clipboard.writeText($('#push-pub').value);toast('已复制公钥')};
+$('#btn-add-tgt').onclick=()=>{
+  const active=S.certs.filter(c=>c.status==='active');
+  if(!active.length)return toast('先签发一张证书再添加推送目标');
+  modal('<h3>添加推送目标</h3><div class="grid" style="margin-bottom:12px">'+
+  '<div><label>主机 / IP</label><input id="m-th" style="width:100%" placeholder="1.2.3.4"></div>'+
+  '<div><label>SSH 端口</label><input id="m-tp" type="number" value="22" style="width:100%"></div>'+
+  '<div><label>用户</label><input id="m-tu" style="width:100%" value="root"></div>'+
+  '<div><label>证书</label><select id="m-td" style="width:100%">'+active.map(c=>'<option>'+esc(c.domain)+'</option>').join('')+'</select></div></div>'+
+  '<label>远程目录（自动创建）</label><input id="m-tpath" style="width:100%;margin-bottom:14px" placeholder="/etc/nginx/certs">'+
+  '<label>写完文件后执行的命令（可选，如 systemctl reload nginx）</label><input id="m-tcmd" style="width:100%;margin-bottom:18px">'+
+  '<div class="row" style="justify-content:flex-end"><button class="ghost" onclick="closeModal()">取消</button><button id="m-ok">添加</button></div>');
+  $('#m-ok').onclick=async()=>{try{
+    await api('/push/targets',{method:'POST',body:JSON.stringify({host:$('#m-th').value.trim(),port:Number($('#m-tp').value)||22,
+      user:$('#m-tu').value.trim()||'root',domain:$('#m-td').value,remotePath:$('#m-tpath').value.trim(),reloadCmd:$('#m-tcmd').value.trim()})});
+    closeModal();toast('已添加目标');await load()}catch(e){toast(e.message)}}};
+$('#t-tgt').onclick=async e=>{const b=e.target.closest('button[data-act]');if(!b)return;const act=b.dataset.act,id=b.dataset.d;
+  if(act==='run'){b.disabled=true;b.textContent='推送中';try{await api('/push/run',{method:'POST',body:JSON.stringify({id})});
+    toast('已触发推送，GHA 桥接中');await load()}catch(err){b.disabled=false;b.textContent='推送';toast('推送失败: '+(err.detail||err.message))}}
+  else if(act==='trust'){await api('/push/trust?id='+encodeURIComponent(id),{method:'POST'});toast('已重置，下次推送重新记录指纹');await load()}
+  else if(act==='dtgt'){confirmModal('删除推送目标','删除后不再向该机器推送证书（机器上已部署的文件不受影响）。',async()=>{
+    await api('/push/targets?id='+encodeURIComponent(id),{method:'DELETE'});toast('已删除');await load()})}};
 function renderApiHelp(){const h=location.origin;
   $('#api-help').textContent =
 '# 白名单内 IP 的机器（免 Token）\\n'+
@@ -359,7 +418,7 @@ function parseRule(line){const m=line.trim().match(/^(.+?)\\s*-\\s*([0-9a-fA-F:.
 function renderActiveRules(){const list=S.settings.allowedDomains||[];
   $('#rule-view').textContent=list.length?list.map(l=>{const p=parseRule(l);
     return p.domains?p.domains.join(',')+' - '+p.ips.join(','):l}).join('\\n'):'（无生效规则）'}
-function render(){renderCerts();renderDns();renderLogs();renderApiHelp();renderPasskey();
+function render(){renderCerts();renderDns();renderLogs();renderPush();renderApiHelp();renderPasskey();
   $('#s-renew').value=S.settings.renewBeforeDays;$('#s-wait').value=S.settings.dnsPropagationSeconds;
   $('#s-email').value=S.settings.acmeContactEmail||'';$('#s-hook').value=S.settings.webhook||'';
   $('#s-totp').value=S.settings.totpSecret||'';updateOtpauth();

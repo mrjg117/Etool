@@ -3,6 +3,7 @@
 import { createSessionCookie, isAdmin, verifyPassword } from "./auth";
 import { platformList } from "./dns";
 import { clientIp, json, rateLimited } from "./http";
+import { pushState } from "./api.push";
 import {
   deleteWebauthnCredential,
   getLogs,
@@ -116,11 +117,12 @@ export async function handleWebauthnDelete(_request: Request, env: Env): Promise
 // 一次性数据快照：列表全部走 metadata，免读正文
 export async function handleState(_request: Request, env: Env): Promise<Response> {
   const settings = await getSettings(env.etool);
-  const [certs, dnsAccounts, logs, webauthnCred] = await Promise.all([
+  const [certs, dnsAccounts, logs, webauthnCred, push] = await Promise.all([
     listCertIndex(env.etool),
     listDnsAccounts(env.etool),
     getLogs(env.etool),
     getWebauthnCredential(env.etool),
+    pushState(env),
   ]);
   return json({
     settings,
@@ -129,6 +131,7 @@ export async function handleState(_request: Request, env: Env): Promise<Response
     logs,
     platforms: platformList(),
     webauthn: !!webauthnCred,
+    ...push,
   });
 }
 

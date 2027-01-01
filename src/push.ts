@@ -1,11 +1,24 @@
-// SSH 推送编排：页面触发 → dispatch GHA → runner 以 GitHub OIDC 身份向
-// Worker 换取私钥与证书（仅进内存）→ ssh2 直连客户机写文件 → 回报结果。
-// 机密分布：SSH 私钥 / GITHUB_TOKEN 只存 Worker；runner 只在内存短暂持有
-// 私钥，不落盘、不打印、job 结束销毁；除本仓库 push workflow 外无人可换凭据。
+// SSH 推送编排：页面触发 / cron 自动 → dispatch GHA（一批一次）→ runner 以
+// GitHub OIDC 身份向 Worker 一次性领取整批私钥与证书（仅进内存）→ ssh2 逐台
+// 直连客户机写文件 → 逐 job 回报。机密分布：SSH 私钥 / GITHUB_TOKEN 只存
+// Worker；runner 只在内存短暂持有私钥，不落盘、不打印、job 结束销毁；
+// 除本仓库 push workflow 外无人可换凭据。
+// 推送状态寄生在 job 记录（成功 job 带 certHash），脏扫描 0 写比对。
 
 import { base64ToBytes, concat, decryptText, encryptText, extractFirstCertificatePem } from "./crypto";
-import { getCert, getPushJob, getPushKey, getPushTarget, savePushJob, savePushKey, savePushTarget } from "./store";
-import type { Env, PushJob, PushJobStatus, PushKey, PushTarget } from "./types";
+import {
+  getCert,
+  getPushBatch,
+  getPushJob,
+  getPushKey,
+  getPushTarget,
+  newJobId,
+  savePushBatch,
+  savePushJob,
+  savePushKey,
+  savePushTarget,
+} from "./store";
+import type { Env, PushBatch, PushJob, PushJobStatus, PushKey, PushTarget } from "./types";
 
 const enc = new TextEncoder();
 
@@ -123,6 +136,12 @@ export async function verifyOidc(env: Env, request: Request): Promise<void> {
 
 // ---------- job 状态 ----------
 
+// 证书内容指纹（SHA-256 前 12 字节 hex）：成功 job 记录它，脏扫描免写比对
+export async function certHashOf(pem: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(pem)));
+  return [...d.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export async function setJob(
   env: Env,
   job: PushJob,
@@ -137,10 +156,10 @@ export async function setJob(
 
 // ---------- dispatch GHA ----------
 
-// inputs 只含 job_id 与 origin，均非机密；凭据由 runner 的 OIDC 身份保证
+// inputs 只含 batch_id 与 origin，均非机密；凭据由 runner 的 OIDC 身份保证
 export async function dispatchPush(
   env: Env,
-  jobId: string,
+  batchId: string,
   origin: string,
 ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) {
@@ -155,7 +174,7 @@ export async function dispatchPush(
       "User-Agent": "etool",
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ ref: "main", inputs: { job_id: jobId, origin } }),
+    body: JSON.stringify({ ref: "main", inputs: { batch_id: batchId, origin } }),
   });
   if (!res.ok) {
     const detail = (await res.text().catch(() => "")).slice(0, 200);
@@ -164,9 +183,52 @@ export async function dispatchPush(
   return { ok: true };
 }
 
-// ---------- runner 换取凭据（GET /p/push/job） ----------
+// 批量派发：每台建 1 条 job（含本次证书指纹）+ batch 记录 + 仅 1 次 GHA dispatch。
+// dispatch 失败时 job 全部落库为 failed（自动推送据此 3 天退避），不写 batch。
+export async function dispatchPushBatch(
+  env: Env,
+  targets: PushTarget[],
+  origin: string,
+): Promise<{ ok: true; batchId: string; jobIds: string[] } | { ok: false; error: string }> {
+  if (!env.GITHUB_TOKEN || !env.GITHUB_REPO) {
+    return { ok: false, error: "github_not_configured" };
+  }
+  await ensurePushKey(env);
+  const batchId = newJobId();
+  const nowIso = new Date().toISOString();
+  const jobs: PushJob[] = [];
+  for (const t of targets) {
+    const cert = await getCert(env.etool, t.domain);
+    if (!cert || cert.status !== "active" || !cert.certPem || !cert.keyPem) continue;
+    jobs.push({
+      id: newJobId(),
+      batchId,
+      status: "dispatched",
+      targetId: t.id,
+      host: `${t.host}:${t.port}`,
+      domain: t.domain,
+      certHash: await certHashOf(cert.certPem),
+      createdAtIso: nowIso,
+    });
+  }
+  if (!jobs.length) return { ok: false, error: "nothing_to_push" };
+  const d = await dispatchPush(env, batchId, origin);
+  if (!d.ok) {
+    for (const j of jobs) {
+      await savePushJob(env.etool, { ...j, status: "failed", error: d.error, finishedAtIso: new Date().toISOString() });
+    }
+    return { ok: false, error: d.error };
+  }
+  const batch: PushBatch = { id: batchId, jobIds: jobs.map((j) => j.id), createdAtIso: nowIso };
+  await savePushBatch(env.etool, batch);
+  for (const j of jobs) await savePushJob(env.etool, j);
+  return { ok: true, batchId, jobIds: batch.jobIds };
+}
+
+// ---------- runner 换取凭据（GET /p/push/batch、/p/push/job） ----------
 
 export interface PushBundle {
+  jobId: string;
   host: string;
   port: number;
   user: string;
@@ -179,7 +241,49 @@ export interface PushBundle {
   keyPem: string;
 }
 
-// 一次性领取：领走后 job → running，再次请求 409（私钥不会二次下发）
+// 一次性领取整批：批内全部 dispatched job → running（领走后不可再领）。
+// SSH 私钥整批只解密 1 次；null = 批次不存在，[] = 无可领取任务。
+export async function loadPushBundles(env: Env, batchId: string): Promise<PushBundle[] | null> {
+  const batch = await getPushBatch(env.etool, batchId);
+  if (!batch) return null;
+  let privPem: string | null = null;
+  const claimed: { job: PushJob; bundle: PushBundle }[] = [];
+  for (const jobId of batch.jobIds) {
+    const job = await getPushJob(env.etool, jobId);
+    if (!job || job.status !== "dispatched") continue;
+    const target = await getPushTarget(env.etool, job.targetId);
+    if (!target) continue;
+    const cert = await getCert(env.etool, job.domain);
+    if (!cert || cert.status !== "active" || !cert.certPem || !cert.keyPem) continue;
+    if (privPem === null) {
+      try {
+        privPem = await loadPrivPem(env);
+      } catch {
+        return [];
+      }
+    }
+    claimed.push({
+      job,
+      bundle: {
+        jobId,
+        host: target.host,
+        port: target.port,
+        user: target.user,
+        remotePath: target.remotePath,
+        reloadCmd: target.reloadCmd,
+        expectedFingerprint: target.fingerprint,
+        privPem,
+        fullchainPem: cert.certPem,
+        leafPem: extractFirstCertificatePem(cert.certPem),
+        keyPem: cert.keyPem,
+      },
+    });
+  }
+  for (const { job } of claimed) await setJob(env, job, { status: "running" });
+  return claimed.map((c) => c.bundle);
+}
+
+// 单 job 领取（旧 workflow 兼容，仅处理改造前在途任务）
 export async function loadPushBundle(env: Env, jobId: string): Promise<PushBundle | null> {
   const job = await getPushJob(env.etool, jobId);
   if (!job || job.status !== "dispatched") return null;
@@ -193,7 +297,9 @@ export async function loadPushBundle(env: Env, jobId: string): Promise<PushBundl
   } catch {
     return null;
   }
+  await setJob(env, job, { status: "running" });
   return {
+    jobId: job.id,
     host: target.host,
     port: target.port,
     user: target.user,

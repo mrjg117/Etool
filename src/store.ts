@@ -10,6 +10,7 @@ import {
   type DnsAccount,
   type DnsMeta,
   type LogEntry,
+  type PushBatch,
   type PushJob,
   type PushJobStatus,
   type PushKey,
@@ -28,6 +29,7 @@ export const kvKey = {
   config: (feature: string) => `cfg:${feature}:main`,
   pushTarget: (id: string) => `pushtgt:${id}`,
   pushJob: (id: string) => `pushjob:${id}`,
+  pushBatch: (id: string) => `pushbatch:${id}`,
   pushKey: "push:key",
 };
 
@@ -298,8 +300,8 @@ export async function getPushJob(kv: KVNamespace, id: string): Promise<PushJob |
 
 export async function savePushJob(kv: KVNamespace, j: PushJob): Promise<void> {
   await kv.put(kvKey.pushJob(j.id), JSON.stringify(j), {
-    // 7 天自动清，无垃圾
-    expirationTtl: 7 * 86400,
+    // 90 天自动清：覆盖续期周期——脏扫描读成功 job 的 certHash 当推送状态
+    expirationTtl: 90 * 86400,
     metadata: { status: j.status, host: j.host, domain: j.domain } satisfies PushJobMeta,
   });
 }
@@ -311,10 +313,17 @@ export interface PushJobMeta {
 }
 
 export async function listPushJobs(kv: KVNamespace, limit = 20): Promise<PushJob[]> {
-  const page = await kv.list<PushJobMeta>({ prefix: "pushjob:", limit: 1000 });
+  // job 90 天 TTL，量级几百；全量收集 keys（分页到底）再取最新 limit 条
+  const names: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await kv.list<PushJobMeta>({ prefix: "pushjob:", cursor, limit: 1000 });
+    for (const k of page.keys) names.push(k.name);
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
   const out: PushJob[] = [];
-  for (const k of page.keys.slice(-limit).reverse()) {
-    const raw = await kv.get(k.name);
+  for (const name of names.slice(-limit).reverse()) {
+    const raw = await kv.get(name);
     if (!raw) continue;
     try {
       out.push(JSON.parse(raw) as PushJob);
@@ -323,6 +332,31 @@ export async function listPushJobs(kv: KVNamespace, limit = 20): Promise<PushJob
     }
   }
   return out;
+}
+
+// ---------- 推送批次 ----------
+
+export async function getPushBatch(kv: KVNamespace, id: string): Promise<PushBatch | null> {
+  const raw = await kv.get(kvKey.pushBatch(id));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as PushBatch;
+  } catch {
+    return null;
+  }
+}
+
+// 与 job 同步过期：7 天足够 runner 回连领取
+export async function savePushBatch(kv: KVNamespace, b: PushBatch): Promise<void> {
+  await kv.put(kvKey.pushBatch(b.id), JSON.stringify(b), { expirationTtl: 7 * 86400 });
+}
+
+// 部署域名自动学习：管理员请求触发，值不变 0 写（GHA runner 回连 origin 用）
+export async function rememberOrigin(kv: KVNamespace, origin: string): Promise<void> {
+  const settings = await getSettings(kv);
+  if (settings.workerOrigin === origin) return;
+  settings.workerOrigin = origin;
+  await saveSettings(kv, settings);
 }
 
 export async function getPushKey(kv: KVNamespace): Promise<PushKey | null> {

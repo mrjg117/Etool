@@ -1,13 +1,14 @@
-// GHA 推送脚本：以 GitHub OIDC 身份向 Worker 一次性领取私钥与证书（仅进内存），
-// ssh2 直连客户机，单次 exec 写全部文件 + 可选 reload，完成回报。
-// 不落盘、不打印任何机密；进程结束内存即销毁。
+// GHA 批量推送脚本：以 GitHub OIDC 身份向 Worker 一次性领取整批私钥与证书
+// （仅进内存），ssh2 逐台直连客户机写全部文件 + 可选 reload，逐 job 回报。
+// 单台失败不影响其他台（继续推剩余的）；有失败则进程退出码非 0（workflow
+// 标红但结果已逐台回报）。不落盘、不打印任何机密；进程结束内存即销毁。
 
 import { createHash } from "node:crypto";
 import { Client } from "ssh2";
 
-const [, , origin, jobId] = process.argv;
-if (!origin || !jobId) {
-  console.error("usage: push.mjs <origin> <job_id>");
+const [, , origin, batchId] = process.argv;
+if (!origin || !batchId) {
+  console.error("usage: push.mjs <origin> <batch_id>");
   process.exit(2);
 }
 
@@ -28,33 +29,53 @@ async function oidcJwt() {
   return (await res.json()).value;
 }
 
-const bundle = await fetchBundle();
-let actualFingerprint = "";
+const bundles = await fetchBundles();
+let failed = 0;
 
-try {
-  const output = await connectAndPush(bundle);
-  await report(true, output);
-} catch (err) {
-  await report(false, String(err?.message ?? err));
+for (const b of bundles) {
+  const tag = `${b.host}:${b.port}`;
+  let actualFingerprint = "";
+  try {
+    const output = await connectAndPush(b, (key) => {
+      actualFingerprint = createHash("sha256").update(key).digest("base64");
+      // TOFU：expected 为空时接受并回报指纹；有期望值则严格比对
+      return !b.expectedFingerprint || actualFingerprint === b.expectedFingerprint;
+    });
+    await report(b.jobId, true, output, actualFingerprint);
+    console.log(`ok ${tag}`);
+  } catch (err) {
+    failed++;
+    const msg = String(err?.message ?? err);
+    await report(b.jobId, false, msg, actualFingerprint);
+    console.error(`FAIL ${tag}: ${msg}`);
+  }
 }
-process.exit(0);
 
-async function fetchBundle() {
-  const res = await fetch(`${origin}/p/push/job?job=${encodeURIComponent(jobId)}`, {
+process.exit(failed ? 1 : 0);
+
+async function fetchBundles() {
+  const res = await fetch(`${origin}/p/push/batch?batch=${encodeURIComponent(batchId)}`, {
     headers: { Authorization: `Bearer ${await oidcJwt()}` },
   });
   if (!res.ok) {
-    console.error(`fetch job failed: HTTP ${res.status}`);
+    console.error(`fetch batch failed: HTTP ${res.status}`);
     process.exit(3);
   }
   const b = await res.json();
-  for (const k of ["host", "port", "user", "remotePath", "privPem", "fullchainPem", "keyPem"]) {
-    if (!b[k]) {
-      console.error(`bundle missing field: ${k}`);
-      process.exit(3);
+  const bundles = Array.isArray(b.bundles) ? b.bundles : null;
+  if (!bundles || !bundles.length) {
+    console.error("batch has no claimable bundles");
+    process.exit(3);
+  }
+  for (const x of bundles) {
+    for (const k of ["jobId", "host", "port", "user", "remotePath", "privPem", "fullchainPem", "keyPem"]) {
+      if (!x[k]) {
+        console.error(`bundle missing field: ${k}`);
+        process.exit(3);
+      }
     }
   }
-  return b;
+  return bundles;
 }
 
 function shQuote(s) {
@@ -78,7 +99,7 @@ function buildScript(b) {
   return lines.join("\n") + "\n";
 }
 
-function connectAndPush(b) {
+function connectAndPush(b, verifyFingerprint) {
   return new Promise((resolve, reject) => {
     const conn = new Client();
     let settled = false;
@@ -109,26 +130,22 @@ function connectAndPush(b) {
       host: b.host,
       port: Number(b.port),
       username: b.user,
-      privateKey: b.privPem,
+      privateKey: Buffer.from(b.privPem),
       readyTimeout: 15_000,
-      // TOFU：expected 为空时接受并回报指纹；有期望值则严格比对
-      hostVerifier: (key, cb) => {
-        actualFingerprint = createHash("sha256").update(key).digest("base64");
-        cb(!b.expectedFingerprint || actualFingerprint === b.expectedFingerprint);
-      },
+      hostVerifier: (key, cb) => cb(verifyFingerprint(key)),
     });
   });
 }
 
-async function report(ok, message) {
+async function report(jobId, ok, message, fingerprint) {
   try {
     await fetch(`${origin}/p/push/report?job=${encodeURIComponent(jobId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${await oidcJwt()}` },
       body: JSON.stringify(
         ok
-          ? { ok: true, output: message, fingerprint: actualFingerprint }
-          : { ok: false, error: message.slice(0, 500), fingerprint: actualFingerprint },
+          ? { ok: true, output: message, fingerprint }
+          : { ok: false, error: String(message).slice(0, 500), fingerprint },
       ),
     });
   } catch (e) {

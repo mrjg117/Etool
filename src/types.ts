@@ -20,6 +20,8 @@ export interface Settings {
   webhook?: string;
   // TOTP 登录二验密钥（base32，设置页生成/录入）；未设置则登录只要密码
   totpSecret?: string;
+  // 部署域名自动学习（管理员请求时记录，值不变 0 写）；GHA runner 回连 origin
+  workerOrigin?: string;
 }
 
 // 证书登记条目：添加即进表，签发成功原地补全
@@ -91,22 +93,33 @@ export interface PushTarget {
   domain: string; // 推送哪张已登记证书
   reloadCmd?: string; // 写完文件后可选执行（如 systemctl reload nginx）
   fingerprint?: string; // TOFU 主机公钥指纹（SHA-256 base64），不匹配即拒绝
+  autoPush?: boolean; // 列表级自动推送开关（缺省关）：证书更新后 cron 自动批量推
   createdAtIso: string;
 }
 
 export type PushJobStatus = "dispatched" | "running" | "done" | "failed";
 
 // 推送任务：dispatched=GHA 已触发 / running=runner 已领任务 / done / failed
+// 状态寄生：成功 job 带本次证书指纹 certHash，脏扫描据此 0 写比对（无独立状态键）
 export interface PushJob {
   id: string;
+  batchId?: string;
   status: PushJobStatus;
   targetId: string;
   host: string;
   domain: string;
+  certHash?: string; // dispatch 时算好的本次证书内容指纹
   createdAtIso: string;
   finishedAtIso?: string;
   error?: string;
   output?: string; // exec 输出片段（排错用，截断存储）
+}
+
+// 推送批次：一次 GHA dispatch 对应的 job 集合（runner 按批领取，job 仍逐台回报）
+export interface PushBatch {
+  id: string;
+  jobIds: string[];
+  createdAtIso: string;
 }
 
 // Worker 内生成的 SSH ed25519 密钥对：公钥明文展示，私钥 AES-GCM 加密存

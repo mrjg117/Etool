@@ -1,25 +1,24 @@
-// 推送管理端点：SSH 密钥、目标 CRUD、触发推送（/api/push*），
-// 以及 GHA runner 专用免 Access 端点（/p/push/job、/p/push/report，OIDC 鉴权）
+// 推送管理端点：SSH 密钥、目标 CRUD（含列表级自动推送开关）、批量触发推送
+// （/api/push*），以及 GHA runner 专用免 Access 端点（/p/push/batch、/p/push/job、
+// /p/push/report，OIDC 鉴权）
 
 import { json } from "./http";
 import { validDomain } from "./auth";
 import {
   deletePushTarget,
   getCert,
-  getPushJob,
   getPushTarget,
   listPushJobs,
   listPushTargets,
-  newJobId,
-  savePushJob,
+  rememberOrigin,
   savePushTarget,
 } from "./store";
 import {
   completeJob,
-  dispatchPush,
+  dispatchPushBatch,
   ensurePushKey,
   loadPushBundle,
-  setJob,
+  loadPushBundles,
   verifyOidc,
   type PushReport,
 } from "./push";
@@ -32,7 +31,7 @@ export async function handlePushKeyGen(_request: Request, env: Env): Promise<Res
   return json({ pubSsh: key.pubSsh });
 }
 
-export async function handlePushTargets(request: Request, env: Env): Promise<Response> {
+export async function handlePushTargets(request: Request, env: Env, url: URL): Promise<Response> {
   const body = (await request.json().catch(() => ({}))) as Partial<PushTarget>;
   const host = (body.host ?? "").trim();
   const port = Number(body.port) || 22;
@@ -48,17 +47,30 @@ export async function handlePushTargets(request: Request, env: Env): Promise<Res
   }
   if (!validDomain(domain)) return json({ error: "invalid_domain" }, 400);
   const t: PushTarget = {
-    id: newJobId(),
+    id: crypto.randomUUID().slice(0, 8),
     host,
     port,
     user,
     remotePath: remotePath.replace(/\/+$/, ""),
     domain,
     reloadCmd: reloadCmd || undefined,
+    autoPush: body.autoPush === true || undefined,
     createdAtIso: new Date().toISOString(),
   };
+  await rememberOrigin(env.etool, url.origin);
   await savePushTarget(env.etool, t);
   return json({ ok: true });
+}
+
+// 列表级自动推送开关：on = 证书更新后由 cron 自动批量推
+export async function handlePushAuto(request: Request, env: Env, url: URL): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as { id?: string; on?: boolean };
+  const t = await getPushTarget(env.etool, (body.id ?? "").trim());
+  if (!t) return json({ error: "not_found" }, 404);
+  t.autoPush = body.on === true;
+  await rememberOrigin(env.etool, url.origin);
+  await savePushTarget(env.etool, t);
+  return json({ ok: true, autoPush: t.autoPush });
 }
 
 export async function handlePushTargetDelete(_request: Request, env: Env, url: URL): Promise<Response> {
@@ -78,34 +90,32 @@ export async function handlePushTrust(_request: Request, env: Env, url: URL): Pr
   return json({ ok: true });
 }
 
-// 触发推送：校验 → 建 job → dispatch GHA
+// 触发推送（单台/批量）：body { id } 或 { ids } → 校验 → 一批一次 dispatch GHA
 export async function handlePushRun(request: Request, env: Env, url: URL): Promise<Response> {
-  const body = (await request.json().catch(() => ({}))) as { id?: string };
-  const id = (body.id ?? "").trim();
-  const target = await getPushTarget(env.etool, id);
-  if (!target) return json({ error: "not_found" }, 404);
-  const cert = await getCert(env.etool, target.domain);
-  if (!cert || cert.status !== "active" || !cert.certPem || !cert.keyPem) {
-    return json({ error: "cert_not_active" }, 400);
+  const body = (await request.json().catch(() => ({}))) as { id?: string; ids?: string[] };
+  const rawIds = Array.isArray(body.ids) && body.ids.length ? body.ids : body.id ? [body.id] : [];
+  const ids = [...new Set(rawIds.map((i) => String(i).trim()).filter(Boolean))];
+  if (!ids.length) return json({ error: "invalid_request" }, 400);
+  const skipped: { id: string; host?: string; error: string }[] = [];
+  const targets: PushTarget[] = [];
+  for (const id of ids) {
+    const t = await getPushTarget(env.etool, id);
+    if (!t) {
+      skipped.push({ id, error: "not_found" });
+      continue;
+    }
+    const cert = await getCert(env.etool, t.domain);
+    if (!cert || cert.status !== "active" || !cert.certPem || !cert.keyPem) {
+      skipped.push({ id, host: t.host, error: "cert_not_active" });
+      continue;
+    }
+    targets.push(t);
   }
-  await ensurePushKey(env);
-
-  const jobId = newJobId();
-  const job = {
-    id: jobId,
-    status: "dispatched" as const,
-    targetId: target.id,
-    host: `${target.host}:${target.port}`,
-    domain: target.domain,
-    createdAtIso: new Date().toISOString(),
-  };
-  const d = await dispatchPush(env, jobId, url.origin);
-  if (!d.ok) {
-    await savePushJob(env.etool, { ...job, status: "failed", error: d.error });
-    return json({ error: "dispatch_failed", detail: d.error }, 502);
-  }
-  await savePushJob(env.etool, job);
-  return json({ ok: true, jobId });
+  if (!targets.length) return json({ error: skipped[0]?.error ?? "nothing_to_push", skipped }, 400);
+  await rememberOrigin(env.etool, url.origin);
+  const r = await dispatchPushBatch(env, targets, url.origin);
+  if (!r.ok) return json({ error: "dispatch_failed", detail: r.error, skipped }, 502);
+  return json({ ok: true, batchId: r.batchId, count: targets.length, skipped });
 }
 
 // ---------- GHA runner 端点（免 Access，GitHub OIDC 鉴权） ----------
@@ -114,7 +124,21 @@ function oidcError(err: unknown): Response {
   return json({ error: err instanceof Error ? err.message : "forbidden" }, 403);
 }
 
-// runner 领取任务：OIDC 校验 → 一次性下发私钥与证书 → job 进 running
+// runner 领取整批：OIDC 校验 → 一次性下发全部 bundle → jobs 进 running
+export async function handlePushBatchFetch(request: Request, env: Env, url: URL): Promise<Response> {
+  const batchId = url.searchParams.get("batch") ?? "";
+  if (!batchId) return json({ error: "invalid_request" }, 400);
+  try {
+    await verifyOidc(env, request);
+  } catch (err) {
+    return oidcError(err);
+  }
+  const bundles = await loadPushBundles(env, batchId);
+  if (!bundles || !bundles.length) return json({ error: "batch unavailable or already taken" }, 409);
+  return json({ bundles });
+}
+
+// runner 领取单任务（旧 workflow 兼容，仅处理改造前在途任务）
 export async function handlePushJobFetch(request: Request, env: Env, url: URL): Promise<Response> {
   const jobId = url.searchParams.get("job") ?? "";
   if (!jobId) return json({ error: "invalid_request" }, 400);
@@ -123,14 +147,13 @@ export async function handlePushJobFetch(request: Request, env: Env, url: URL): 
   } catch (err) {
     return oidcError(err);
   }
+  // loadPushBundle 已把 job 置为 running（一次性语义）
   const bundle = await loadPushBundle(env, jobId);
   if (!bundle) return json({ error: "job unavailable or already taken" }, 409);
-  const job = (await getPushJob(env.etool, jobId))!;
-  await setJob(env, job, { status: "running" });
   return json(bundle);
 }
 
-// runner 回报结果：OIDC 校验 → 更新 job + TOFU 指纹
+// runner 回报结果（逐 job）：OIDC 校验 → 更新 job + TOFU 指纹
 export async function handlePushReport(request: Request, env: Env, url: URL): Promise<Response> {
   const jobId = url.searchParams.get("job") ?? "";
   if (!jobId) return json({ error: "invalid_request" }, 400);

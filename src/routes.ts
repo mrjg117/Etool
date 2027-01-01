@@ -28,6 +28,8 @@ import {
 } from "./api.cert";
 import { handleDnsAdd, handleDnsDelete, handleDnsVerify } from "./api.dns";
 import {
+  handlePushAuto,
+  handlePushBatchFetch,
   handlePushJobFetch,
   handlePushKeyGen,
   handlePushReport,
@@ -53,7 +55,8 @@ const ROUTES: Route[] = [
   // 免 Access 外部端点
   { m: "GET", p: "/p/cert", auth: "pass", h: handlePullCert },
   { m: "GET", p: "/p/health", auth: "pass", h: async () => json({ ok: true }) },
-  { m: "GET", p: "/p/push/job", auth: "pass", h: handlePushJobFetch }, // GHA runner 领任务（OIDC）
+  { m: "GET", p: "/p/push/batch", auth: "pass", h: handlePushBatchFetch }, // GHA runner 领整批（OIDC）
+  { m: "GET", p: "/p/push/job", auth: "pass", h: handlePushJobFetch }, // GHA runner 领单任务（OIDC，旧版兼容）
   { m: "POST", p: "/p/push/report", auth: "pass", h: handlePushReport }, // GHA runner 回报（OIDC）
 
   // 控制页 + 登录流程（Access 保护，应用内免会话）
@@ -80,12 +83,13 @@ const ROUTES: Route[] = [
   { m: "DELETE", p: "/api/dns", auth: "admin", h: handleDnsDelete },
   { m: "POST", p: "/api/dns/verify", auth: "admin", h: handleDnsVerify },
 
-  // SSH 推送（页面触发 → GHA runner 内存推送 → 客户机）
+  // SSH 推送（页面/cron 触发 → 一次 GHA 批量推送 → 客户机）
   { m: "POST", p: "/api/push/keygen", auth: "admin", h: handlePushKeyGen },
   { m: "POST", p: "/api/push/targets", auth: "admin", h: handlePushTargets },
   { m: "DELETE", p: "/api/push/targets", auth: "admin", h: handlePushTargetDelete },
+  { m: "POST", p: "/api/push/auto", auth: "admin", h: handlePushAuto }, // 列表级自动推送开关
   { m: "POST", p: "/api/push/trust", auth: "admin", h: handlePushTrust },
-  { m: "POST", p: "/api/push/run", auth: "admin", h: handlePushRun },
+  { m: "POST", p: "/api/push/run", auth: "admin", h: handlePushRun }, // 单台/批量
 ];
 
 const EXACT = new Map<string, Route>(ROUTES.map((r) => [`${r.m} ${r.p}`, r]));

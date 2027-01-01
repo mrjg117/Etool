@@ -144,7 +144,7 @@ pre.code{background:var(--code);border:1px solid var(--line);border-radius:10px;
   <div id="main">
   <div id="p-certs">
     <div class="pagehead">
-      <div><h2>证书</h2><div class="sub" style="margin-bottom:0">登记即入表，队列自动签发；剩 <span id="rbd">30</span> 天自动续期（到期前旧证书一直有效）</div></div>
+      <div><h2>证书</h2><div class="sub" style="margin-bottom:0">登记即入表，队列自动签发；剩 <span id="rbd">30</span> 天进入续期窗口，续期钉在 30 天网格上，到期日逐渐统一（旧证书始终有效到被替换）</div></div>
       <div class="actions"><input id="q" placeholder="搜索域名…" style="width:200px"><button id="btn-add-cert">+ 添加</button></div>
     </div>
     <div class="card tblwrap"><table id="t-cert"></table></div>
@@ -162,8 +162,8 @@ pre.code{background:var(--code);border:1px solid var(--line);border-radius:10px;
   </div>
   <div id="p-push" style="display:none">
     <div class="pagehead">
-      <div><h2>推送</h2><div class="sub" style="margin-bottom:0">经 GHA 把证书主动推到客户机；私钥只存 Worker，runner 仅内存短暂持有、用完销毁，客户机零安装</div></div>
-      <div class="actions"><button id="btn-add-tgt">+ 添加目标</button></div>
+      <div><h2>推送</h2><div class="sub" style="margin-bottom:0">经 GHA 把证书推到客户机，一次批量推多台；私钥只存 Worker，runner 仅内存短暂持有、用完销毁，客户机零安装。开「自动」的目标在证书更新后自动批量推（约 60 天一次，失败 3 天重试）</div></div>
+      <div class="actions"><button id="btn-push-all" class="ghost">全部推送</button><button id="btn-add-tgt">+ 添加目标</button></div>
     </div>
     <div class="card">
       <h3 style="margin-top:0">SSH 公钥（写进客户机 authorized_keys，公钥非机密）</h3>
@@ -343,15 +343,16 @@ function renderLogs(){$('#t-log').innerHTML='<thead><tr><th style="width:150px">
 function renderPush(){
   const pub=$('#push-pub');
   if(S.pubSsh){pub.value=S.pubSsh;$('#btn-push-pub-copy').style.display=''}else{pub.value='';$('#btn-push-pub-copy').style.display='none'}
-  $('#t-tgt').innerHTML='<thead><tr><th>主机</th><th>用户</th><th>证书</th><th>远程目录</th><th>主机指纹</th><th>操作</th></tr></thead><tbody>'+
+  $('#t-tgt').innerHTML='<thead><tr><th>主机</th><th>用户</th><th>证书</th><th>远程目录</th><th>自动</th><th>主机指纹</th><th>操作</th></tr></thead><tbody>'+
     (S.targets.length?S.targets.map(t=>'<tr><td><code>'+esc(t.host)+':'+t.port+'</code></td><td>'+esc(t.user)+
     '</td><td><code>'+esc(t.domain)+'</code></td><td class="mut">'+esc(t.remotePath)+'</td>'+
+    '<td><button type="button" class="sm '+(t.autoPush?'':'ghost')+'" data-act="auto" data-on="'+(t.autoPush?0:1)+'" data-d="'+esc(t.id)+'" title="开启后证书更新时自动推送这台；手动推送不受影响">'+(t.autoPush?'自动开':'自动关')+'</button></td>'+
     '<td>'+(t.fingerprint?'<span class="badge ok" title="'+esc(t.fingerprint)+'">已登记</span>':'<span class="badge">待首次推送</span>')+'</td>'+
     '<td><div class="row"><button type="button" class="sm" data-act="run" data-d="'+esc(t.id)+'">推送</button>'+
     '<div class="menu-wrap"><button type="button" class="sm ghost ops-btn">操作 ▾</button><div class="ops">'+
     '<button type="button" data-act="trust" data-d="'+esc(t.id)+'">重置指纹</button>'+
     '<button type="button" class="danger" data-act="dtgt" data-d="'+esc(t.id)+'">删除</button></div></div></div></td></tr>').join('')
-    :'<tr><td colspan="6" class="empty">暂无推送目标，点右上角「+ 添加目标」</td></tr>')+'</tbody>';
+    :'<tr><td colspan="7" class="empty">暂无推送目标，点右上角「+ 添加目标」</td></tr>')+'</tbody>';
   const jb=s=>s==='done'?'<span class="badge ok">完成</span>':s==='failed'?'<span class="badge err">失败</span>':'<span class="badge blue">'+(s==='running'?'推送中':'已触发')+'</span>';
   $('#t-jobs').innerHTML='<thead><tr><th style="width:150px">时间</th><th>目标</th><th>证书</th><th>状态</th><th>详情</th></tr></thead><tbody>'+
     (S.jobs.length?S.jobs.map(j=>'<tr><td class="mut">'+esc(j.createdAtIso.slice(5,19).replace('T',' '))+'</td><td><code>'+esc(j.host)+'</code></td>'+
@@ -360,6 +361,12 @@ function renderPush(){
     :'<tr><td colspan="5" class="empty">暂无推送记录</td></tr>')+'</tbody>'}
 $('#btn-push-keygen').onclick=async()=>{try{await api('/push/keygen',{method:'POST'});toast('已生成 SSH 密钥');await load()}catch(e){toast(e.message)}};
 $('#btn-push-pub-copy').onclick=()=>{navigator.clipboard.writeText($('#push-pub').value);toast('已复制公钥')};
+$('#btn-push-all').onclick=async()=>{const b=$('#btn-push-all');if(!S.targets.length)return toast('先添加推送目标');
+  b.disabled=true;b.textContent='触发中…';
+  try{const r=await api('/push/run',{method:'POST',body:JSON.stringify({ids:S.targets.map(t=>t.id)})});
+    toast('已触发批量推送 '+r.count+' 台'+((r.skipped||[]).length?'（跳过 '+r.skipped.length+' 台：证书未签发或目标已失效）':''));await load()}
+  catch(e){toast('推送失败: '+(e.detail||e.message))}
+  b.disabled=false;b.textContent='全部推送'};
 $('#btn-add-tgt').onclick=()=>{
   const active=S.certs.filter(c=>c.status==='active');
   if(!active.length)return toast('先签发一张证书再添加推送目标');
@@ -369,15 +376,19 @@ $('#btn-add-tgt').onclick=()=>{
   '<div><label>用户</label><input id="m-tu" style="width:100%" value="root"></div>'+
   '<div><label>证书</label><select id="m-td" style="width:100%">'+active.map(c=>'<option>'+esc(c.domain)+'</option>').join('')+'</select></div></div>'+
   '<label>远程目录（自动创建）</label><input id="m-tpath" style="width:100%;margin-bottom:14px" placeholder="/etc/nginx/certs">'+
-  '<label>写完文件后执行的命令（可选，如 systemctl reload nginx）</label><input id="m-tcmd" style="width:100%;margin-bottom:18px">'+
+  '<label>写完文件后执行的命令（可选，如 systemctl reload nginx）</label><input id="m-tcmd" style="width:100%;margin-bottom:14px">'+
+  '<label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--fg);margin-bottom:18px"><input type="checkbox" id="m-tauto" style="width:auto;margin:0"> 证书更新后自动推送（列表可随时开关）</label>'+
   '<div class="row" style="justify-content:flex-end"><button class="ghost" onclick="closeModal()">取消</button><button id="m-ok">添加</button></div>');
   $('#m-ok').onclick=async()=>{try{
     await api('/push/targets',{method:'POST',body:JSON.stringify({host:$('#m-th').value.trim(),port:Number($('#m-tp').value)||22,
-      user:$('#m-tu').value.trim()||'root',domain:$('#m-td').value,remotePath:$('#m-tpath').value.trim(),reloadCmd:$('#m-tcmd').value.trim()})});
+      user:$('#m-tu').value.trim()||'root',domain:$('#m-td').value,remotePath:$('#m-tpath').value.trim(),reloadCmd:$('#m-tcmd').value.trim(),
+      autoPush:$('#m-tauto').checked})});
     closeModal();toast('已添加目标');await load()}catch(e){toast(e.message)}}};
 $('#t-tgt').onclick=async e=>{const b=e.target.closest('button[data-act]');if(!b)return;const act=b.dataset.act,id=b.dataset.d;
   if(act==='run'){b.disabled=true;b.textContent='推送中';try{await api('/push/run',{method:'POST',body:JSON.stringify({id})});
     toast('已触发推送');await load()}catch(err){b.disabled=false;b.textContent='推送';toast('推送失败: '+(err.detail||err.message))}}
+  else if(act==='auto'){const on=b.dataset.on==='1';b.disabled=true;
+    try{await api('/push/auto',{method:'POST',body:JSON.stringify({id,on})});await load()}catch(err){b.disabled=false;toast(err.message)}}
   else if(act==='trust'){await api('/push/trust?id='+encodeURIComponent(id),{method:'POST'});toast('已重置，下次推送重新记录指纹');await load()}
   else if(act==='dtgt'){confirmModal('删除推送目标','删除后不再向该机器推送证书（机器上已部署的文件不受影响）。',async()=>{
     await api('/push/targets?id='+encodeURIComponent(id),{method:'DELETE'});toast('已删除');await load()})}};
